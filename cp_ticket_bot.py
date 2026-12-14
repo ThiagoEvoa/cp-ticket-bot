@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
+from urllib.parse import urlsplit
 
 from playwright.sync_api import Error, Locator, Page, TimeoutError, sync_playwright
 
@@ -1255,36 +1256,51 @@ def is_any_discount_option_visible(page: Page) -> bool:
     return first_visible_locator(option_candidates, timeout_ms=1000) is not None
 
 
-def wait_for_purchase_form_ready(page: Page) -> None:
+def wait_for_purchase_form_ready(
+    page: Page, *, timeout_ms: int = 20000, sale_failures: Optional[list[str]] = None
+) -> None:
+    deadline = time_mod.monotonic() + timeout_ms / 1000
     try:
-        page.wait_for_function(
-            """() => {
-              const visible = (node) => {
-                const style = window.getComputedStyle(node);
-                return style.display !== 'none' && style.visibility !== 'hidden' &&
-                  Number(style.opacity || '1') > 0 && node.getClientRects().length > 0;
-              };
-              const discountLabel = Array.from(document.querySelectorAll(
-                'label, [aria-label], [aria-labelledby], span, p'
-              )).some((node) => visible(node) &&
-                /discount|desconto/i.test([
-                  node.innerText || node.textContent || '',
-                  node.getAttribute('aria-label') || '',
-                  node.getAttribute('aria-labelledby') || '',
-                ].join(' ')));
-              const additionalInfo = Array.from(document.querySelectorAll('input'))
-                .some((node) => visible(node) &&
-                  /additional information|informacao adicional|informação adicional/i.test(
-                    node.getAttribute('aria-label') || ''
-                  ));
-              const nextButton = Array.from(document.querySelectorAll('button'))
-                .some((node) => visible(node) && /^(next|seguinte)$/i.test(
-                  (node.innerText || '').trim()
-                ));
-              return discountLabel || additionalInfo || nextButton;
-            }""",
-            timeout=20000,
-        )
+        while True:
+            if sale_failures:
+                raise RuntimeError(sale_failures[0])
+            remaining_ms = int((deadline - time_mod.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise TimeoutError("Timed out waiting for purchase form")
+            try:
+                page.wait_for_function(
+                    """() => {
+                      const visible = (node) => {
+                        const style = window.getComputedStyle(node);
+                        return style.display !== 'none' && style.visibility !== 'hidden' &&
+                          Number(style.opacity || '1') > 0 && node.getClientRects().length > 0;
+                      };
+                      const discountLabel = Array.from(document.querySelectorAll(
+                        'label, [aria-label], [aria-labelledby], span, p'
+                      )).some((node) => visible(node) &&
+                        /discount|desconto/i.test([
+                          node.innerText || node.textContent || '',
+                          node.getAttribute('aria-label') || '',
+                          node.getAttribute('aria-labelledby') || '',
+                        ].join(' ')));
+                      const additionalInfo = Array.from(document.querySelectorAll('input'))
+                        .some((node) => visible(node) &&
+                          /additional information|informacao adicional|informação adicional/i.test(
+                            node.getAttribute('aria-label') || ''
+                          ));
+                      const nextButton = Array.from(document.querySelectorAll('button'))
+                        .some((node) => visible(node) && /^(next|seguinte)$/i.test(
+                          (node.innerText || '').trim()
+                        ));
+                      return discountLabel || additionalInfo || nextButton;
+                    }""",
+                    timeout=min(remaining_ms, 250),
+                )
+                if sale_failures:
+                    raise RuntimeError(sale_failures[0])
+                return
+            except TimeoutError:
+                continue
     except TimeoutError as exc:
         diagnostics = page.evaluate(
             """() => ({
@@ -1306,7 +1322,9 @@ def wait_for_purchase_form_ready(page: Page) -> None:
         ) from exc
 
 
-def click_proceed_to_purchase(page: Page, detect_no_seats: bool) -> None:
+def click_proceed_to_purchase(
+    page: Page, detect_no_seats: bool, timeout_ms: int = 60000
+) -> None:
     button = page.get_by_role(
         "button", name=re.compile(r"^\s*proceed to purchase\s*$", re.IGNORECASE)
     ).first
@@ -1325,10 +1343,70 @@ def click_proceed_to_purchase(page: Page, detect_no_seats: bool) -> None:
             f"refusing to click an ambiguous modal button. Visible buttons: {buttons}"
         ) from exc
 
-    robust_click(page, button)
-    if detect_no_seats:
-        detect_no_seats_and_raise(page)
-    wait_for_purchase_form_ready(page)
+    sale_failures: list[str] = []
+    auth_failures: list[str] = []
+
+    def is_sale_request(request) -> bool:
+        parsed = urlsplit(request.url)
+        host = (parsed.hostname or "").lower()
+        return (
+            request.method == "POST"
+            and (host == "cp.pt" or host.endswith(".cp.pt"))
+            and parsed.path.rstrip("/").endswith("/sale")
+        )
+
+    def capture_response(response) -> None:
+        if not is_sale_request(response.request):
+            return
+        if response.status < 400:
+            auth_failures.clear()
+            return
+        details = []
+        try:
+            payload = response.json()
+            if isinstance(payload, dict):
+                # Only expose CP's error fields, never request headers, tokens,
+                # complete response bodies or successful sale/customer records.
+                for key in ("error", "description", "message"):
+                    value = payload.get(key)
+                    if isinstance(value, str):
+                        details.append(re.sub(r"\s+", " ", value).strip()[:400])
+        except (Error, ValueError):
+            pass
+        message = (
+            f"CP could not start checkout: POST /sale returned HTTP {response.status}"
+            + (f" — {'; '.join(details)}" if details else "")
+        )
+        # CP retries a 401 after refreshing its access token. Give that retry
+        # the configured checkout timeout before treating it as a failure.
+        if response.status == 401:
+            auth_failures.append(message)
+        else:
+            sale_failures.append(message)
+
+    def capture_failed_request(request) -> None:
+        if is_sale_request(request):
+            sale_failures.append(
+                f"CP could not start checkout: POST /sale failed: {request.failure}"
+            )
+
+    page.on("response", capture_response)
+    page.on("requestfailed", capture_failed_request)
+    try:
+        robust_click(page, button)
+        if detect_no_seats:
+            detect_no_seats_and_raise(page)
+        try:
+            wait_for_purchase_form_ready(
+                page, timeout_ms=timeout_ms, sale_failures=sale_failures
+            )
+        except RuntimeError as exc:
+            if auth_failures and not sale_failures:
+                raise RuntimeError(auth_failures[-1]) from exc
+            raise
+    finally:
+        page.remove_listener("response", capture_response)
+        page.remove_listener("requestfailed", capture_failed_request)
 
 
 def click_discount_trigger(page: Page, selectors: list[list[str]]) -> None:
@@ -1684,7 +1762,7 @@ def run_flow_from_json(
                     state.date_field_set = True
 
                 if is_proceed_to_purchase_click(step):
-                    click_proceed_to_purchase(page, detect_no_seats)
+                    click_proceed_to_purchase(page, detect_no_seats, cfg.ui_timeout_ms)
                     wait_for_settle(page, cfg)
                     if cfg.log_steps:
                         print(f"[{now_ts()}] [{flow_path.name}] step {index}/{len(steps)} ok purchase form opened")
