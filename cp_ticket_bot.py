@@ -1301,17 +1301,35 @@ def click_discount_trigger(page: Page, selectors: list[list[str]]) -> None:
               return style.display !== 'none' && style.visibility !== 'hidden' &&
                 Number(style.opacity || '1') > 0 && node.getClientRects().length > 0;
             };
-            const labels = Array.from(document.querySelectorAll('label, span, div'))
+            const labels = Array.from(document.querySelectorAll('label, span, p, div'))
               .filter((node) => isVisible(node) && /^(discount|desconto)\\s*\\*?$/i.test(
                 (node.textContent || '').replace(/\\s+/g, ' ').trim()
               ));
+            const triggerSelector = [
+              '[role="combobox"]', '[aria-haspopup="listbox"]', '[id^="select-"]',
+              '[aria-label*="Discount" i]', '[aria-label*="Desconto" i]',
+              '.react-select__control', '[class*="select__control"]',
+            ].join(',');
             for (const label of labels) {
-              const root = label.closest('div, form, section') || label.parentElement;
-              const target = root?.querySelector(
-                '[id^="select-"], [aria-label*="Discount" i], [aria-label*="Desconto" i], ' +
-                '[role="combobox"]'
-              );
-              if (target && isVisible(target)) { target.click(); return true; }
+              const associated = label.htmlFor && document.getElementById(label.htmlFor);
+              if (associated && isVisible(associated)) { associated.click(); return true; }
+
+              // CP has rendered this field as both a labelled native control and a
+              // custom React select. Walk outward from the exact label so unrelated
+              // selects elsewhere in the purchase form are never clicked.
+              let root = label;
+              for (let depth = 0; root && depth < 6; depth++, root = root.parentElement) {
+                const target = Array.from(root.querySelectorAll(triggerSelector))
+                  .find((node) => node !== label && isVisible(node));
+                if (target) { target.click(); return true; }
+              }
+
+              const sibling = label.nextElementSibling;
+              if (sibling && isVisible(sibling)) {
+                const target = sibling.matches(triggerSelector) ? sibling :
+                  sibling.querySelector(triggerSelector);
+                if (target && isVisible(target)) { target.click(); return true; }
+              }
             }
             return false;
         }"""
@@ -1492,7 +1510,23 @@ def run_flow_from_json(
                 continue
 
             if step_type == "navigate":
-                page.goto(step["url"], wait_until="domcontentloaded")
+                url = str(step["url"]).strip()
+                # Flow files are sometimes copied from Markdown and end up with
+                # the link syntax stored literally instead of just the URL.
+                markdown_link = re.fullmatch(r"\[([^\]]+)\]\((https?://[^)]+)\)", url)
+                if markdown_link:
+                    url = markdown_link.group(2).replace(r"\&", "&")
+                try:
+                    page.goto(url, wait_until="domcontentloaded")
+                except Error as exc:
+                    # The CP site can immediately send an authenticated session
+                    # through its identity provider. Playwright reports that
+                    # legitimate redirect as an interrupted goto; wait for the
+                    # destination navigation to settle before treating it as a
+                    # failed flow step.
+                    if "interrupted by another navigation" not in str(exc).lower():
+                        raise
+                    page.wait_for_load_state("domcontentloaded", timeout=cfg.ui_timeout_ms)
                 try:
                     page.wait_for_load_state("networkidle", timeout=min(cfg.ui_timeout_ms, 15000))
                 except TimeoutError:
