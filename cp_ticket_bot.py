@@ -1256,14 +1256,79 @@ def is_any_discount_option_visible(page: Page) -> bool:
 
 
 def wait_for_purchase_form_ready(page: Page) -> None:
-    markers = [
-        page.locator("input[aria-label*='Additional information' i]").first,
-        page.locator("input[aria-label*='informacao adicional' i]").first,
-        page.locator("input[aria-label*='informação adicional' i]").first,
-        page.get_by_text(re.compile(r"(discount|desconto)", re.IGNORECASE)).first,
-        page.get_by_role("button", name=re.compile(r"next|seguinte", re.IGNORECASE)).first,
-    ]
-    first_visible_locator(markers, timeout_ms=20000)
+    try:
+        page.wait_for_function(
+            """() => {
+              const visible = (node) => {
+                const style = window.getComputedStyle(node);
+                return style.display !== 'none' && style.visibility !== 'hidden' &&
+                  Number(style.opacity || '1') > 0 && node.getClientRects().length > 0;
+              };
+              const discountLabel = Array.from(document.querySelectorAll(
+                'label, [aria-label], [aria-labelledby], span, p'
+              )).some((node) => visible(node) &&
+                /discount|desconto/i.test([
+                  node.innerText || node.textContent || '',
+                  node.getAttribute('aria-label') || '',
+                  node.getAttribute('aria-labelledby') || '',
+                ].join(' ')));
+              const additionalInfo = Array.from(document.querySelectorAll('input'))
+                .some((node) => visible(node) &&
+                  /additional information|informacao adicional|informação adicional/i.test(
+                    node.getAttribute('aria-label') || ''
+                  ));
+              const nextButton = Array.from(document.querySelectorAll('button'))
+                .some((node) => visible(node) && /^(next|seguinte)$/i.test(
+                  (node.innerText || '').trim()
+                ));
+              return discountLabel || additionalInfo || nextButton;
+            }""",
+            timeout=20000,
+        )
+    except TimeoutError as exc:
+        diagnostics = page.evaluate(
+            """() => ({
+              title: document.title,
+              matchingText: (document.body?.innerText || '').split('\\n')
+                .map((line) => line.trim())
+                .filter((line) => /discount|desconto|proceed to purchase/i.test(line))
+                .slice(0, 10),
+              buttons: Array.from(document.querySelectorAll('button'))
+                .filter((node) => node.getClientRects().length > 0)
+                .map((node) => (node.innerText || node.getAttribute('aria-label') || '')
+                  .replace(/\\s+/g, ' ').trim())
+                .filter(Boolean).slice(0, 20),
+            })"""
+        )
+        raise RuntimeError(
+            "Purchase form did not appear after proceeding to purchase. "
+            f"Visible page diagnostics: {diagnostics}"
+        ) from exc
+
+
+def click_proceed_to_purchase(page: Page, detect_no_seats: bool) -> None:
+    button = page.get_by_role(
+        "button", name=re.compile(r"^\s*proceed to purchase\s*$", re.IGNORECASE)
+    ).first
+    try:
+        button.wait_for(state="visible", timeout=5000)
+    except (TimeoutError, Error) as exc:
+        buttons = page.evaluate(
+            """() => Array.from(document.querySelectorAll('button'))
+              .filter((node) => node.getClientRects().length > 0)
+              .map((node) => (node.innerText || node.getAttribute('aria-label') || '')
+                .replace(/\\s+/g, ' ').trim())
+              .filter(Boolean).slice(0, 20)"""
+        )
+        raise RuntimeError(
+            "Could not find the named 'Proceed to purchase' button; "
+            f"refusing to click an ambiguous modal button. Visible buttons: {buttons}"
+        ) from exc
+
+    robust_click(page, button)
+    if detect_no_seats:
+        detect_no_seats_and_raise(page)
+    wait_for_purchase_form_ready(page)
 
 
 def click_discount_trigger(page: Page, selectors: list[list[str]]) -> None:
@@ -1617,6 +1682,13 @@ def run_flow_from_json(
                 if is_search_trips_click(step) and not state.date_field_set:
                     set_date_field(page, travel_date)
                     state.date_field_set = True
+
+                if is_proceed_to_purchase_click(step):
+                    click_proceed_to_purchase(page, detect_no_seats)
+                    wait_for_settle(page, cfg)
+                    if cfg.log_steps:
+                        print(f"[{now_ts()}] [{flow_path.name}] step {index}/{len(steps)} ok purchase form opened")
+                    continue
 
                 if is_buy_trip_click(step):
                     click_buy_trip(page, selectors)
