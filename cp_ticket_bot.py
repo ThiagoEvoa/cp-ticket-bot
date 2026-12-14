@@ -1233,11 +1233,16 @@ def is_discount_trigger_click(step: dict) -> bool:
 def filter_discount_trigger_selectors(selectors: list[list[str]]) -> list[list[str]]:
     safe: list[list[str]] = []
     for chain in selectors:
-        if not chain:
-            continue
-        primary = chain[0].lower()
-        if "aria/discount" in primary or "aria/desconto" in primary or "select-" in primary:
-            safe.append(chain)
+        for selector in chain:
+            lowered = selector.lower()
+            if (
+                "aria/discount" in lowered
+                or "aria/desconto" in lowered
+                or "select-" in lowered
+                or lowered.endswith("/img")
+                or re.search(r"\bimg\b", lowered)
+            ):
+                safe.append([selector])
     return safe
 
 
@@ -1302,13 +1307,17 @@ def click_discount_trigger(page: Page, selectors: list[list[str]]) -> None:
                 Number(style.opacity || '1') > 0 && node.getClientRects().length > 0;
             };
             const labels = Array.from(document.querySelectorAll('label, span, p, div'))
-              .filter((node) => isVisible(node) && /^(discount|desconto)\\s*\\*?$/i.test(
-                (node.textContent || '').replace(/\\s+/g, ' ').trim()
-              ));
+              .filter((node) => {
+                if (!isVisible(node)) return false;
+                const text = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+                return /^(discount|desconto)\\s*\\*?$/i.test(text) ||
+                  (/^(discount|desconto)\\b/i.test(text) && text.length <= 48);
+              });
             const triggerSelector = [
-              '[role="combobox"]', '[aria-haspopup="listbox"]', '[id^="select-"]',
+              '[role="combobox"]', '[aria-haspopup]', '[id*="select" i]',
               '[aria-label*="Discount" i]', '[aria-label*="Desconto" i]',
               '.react-select__control', '[class*="select__control"]',
+              '[role="button"]', 'button', 'input', 'img',
             ].join(',');
             for (const label of labels) {
               const associated = label.htmlFor && document.getElementById(label.htmlFor);
@@ -1341,7 +1350,35 @@ def click_discount_trigger(page: Page, selectors: list[list[str]]) -> None:
         return
 
     if locator is None:
-        raise RuntimeError("Could not find discount dropdown trigger with fallback locators.")
+        diagnostics = page.evaluate(
+            """() => {
+              const visible = (node) => {
+                const style = window.getComputedStyle(node);
+                return style.display !== 'none' && style.visibility !== 'hidden' &&
+                  Number(style.opacity || '1') > 0 && node.getClientRects().length > 0;
+              };
+              const controls = Array.from(document.querySelectorAll(
+                'label, input, button, [role], [aria-haspopup], [id*="select" i], img'
+              )).filter(visible).map((node) => ({
+                tag: node.tagName.toLowerCase(),
+                id: node.id || '',
+                role: node.getAttribute('role') || '',
+                aria: node.getAttribute('aria-label') || node.getAttribute('aria-labelledby') || '',
+                text: (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 100),
+                className: typeof node.className === 'string' ? node.className.slice(0, 100) : '',
+              })).filter((item) => /discount|desconto|select/i.test(
+                [item.id, item.role, item.aria, item.text, item.className].join(' ')
+              )).slice(0, 20);
+              const text = (document.body?.innerText || '').split('\\n')
+                .map((line) => line.trim()).filter((line) => /discount|desconto/i.test(line))
+                .slice(0, 10);
+              return {title: document.title, controls, matchingText: text};
+            }"""
+        )
+        raise RuntimeError(
+            "Could not find discount dropdown trigger with fallback locators. "
+            f"Visible page diagnostics: {diagnostics}"
+        )
 
 
 def read_visible_discount_options(page: Page) -> list[str]:
